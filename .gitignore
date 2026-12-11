@@ -1,0 +1,14 @@
+*.o
+verify
+.venv/
+__pycache__/
+*.pyc
+hpatches
+hpatches/
+mirflickr
+mirflickr/
+cache/
+runs/
+results_*/
+*.txt
+!split.txt
