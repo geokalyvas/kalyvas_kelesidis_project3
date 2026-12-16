@@ -6,56 +6,39 @@
 #include <cstdint>
 #include "search_methods.hpp"
 
-// Δομή για τα κβαντισμένα δεδομένα μιας εικόνας στη βάση
-struct PQEncodedImage {
-    const DatabaseImage* img;
-    std::vector<uint8_t> pq_code; // M bytes (ένας δείκτης ανά υπο-διάνυσμα)
+struct PQItem {
+    std::string id;
+    std::vector<uint16_t> codes; // m_sub κωδικοί
 };
 
 class IVFPQ {
 private:
-    int num_clusters; // kclusters (default: ceil(sqrt(n)))
-    int nprobe;       // nprobe (default: 5)
-    int m;            // M υπο-διανύσματα (default: 16)
-    int nbits;        // nbits ανά υπο-χώρο (default: 8 -> 256 κέντρα)
-    int k_pq;         // 2^nbits
-    int seed;         // -seed παράμετρος
-    int vec_dim;      // Διάσταση K
-    int sub_dim;      // K / M
+    int kclusters_;
+    int nprobe_;
+    int m_sub_;
+    int nbits_;
+    unsigned int seed_;
+    size_t dim_ = 0;
+    size_t sub_dim_ = 0;
+    int ks_ = 0; // 2^nbits (ή <= train_size)
 
-    // Coarse IVF centroids: επίπεδος πίνακας μεγέθους [num_clusters * vec_dim]
-    std::vector<float> ivf_centroids_flat;
+    std::vector<std::vector<float>> coarse_centroids_;               // [kclusters][dim]
+    std::vector<std::vector<std::vector<float>>> pq_codebooks_;      // [m_sub][ks][sub_dim]
+    std::vector<std::vector<PQItem>> inv_lists_;                     // [kclusters]
 
-    // PQ centroids: επίπεδος πίνακας μεγέθους [m * k_pq * sub_dim]
-    // Προσπέλαση: part * (k_pq * sub_dim) + k * sub_dim + d
-    std::vector<float> pq_centroids_flat;
-
-    // Ανεστραμμένες λίστες
-    std::vector<std::vector<PQEncodedImage>> inverted_lists;
-
-    // Επαναχρησιμοποιούμενοι buffers για το search (αποφυγή malloc ανά query)
-    mutable std::vector<std::pair<float, int>> coarse_dist_buffer;
-    mutable std::vector<float> q_res_buffer;
-    mutable std::vector<float> dist_table_flat; // Μέγεθος m * k_pq
-
-    // Αυτόνομη υλοποίηση k-means πάνω σε επίπεδο 1D buffer
-    void run_kmeans_flat(const float* data,
-                         int n,
-                         int dim,
-                         int k,
-                         int max_iters,
-                         float* centroids,
-                         std::vector<int>& assignments,
-                         int current_seed);
-
-    // Βελτιστοποιημένη ευκλείδεια απόσταση με loop unrolling
-    static inline float squared_euclidean(const float* a, const float* b, int dim);
+    int findNearestCoarse(const std::vector<float>& vec) const;
+    uint16_t findNearestSub(int sub_idx, const float* sub_vec) const;
 
 public:
-    IVFPQ(int clusters = -1, int nprobe_val = 5, int m_val = 16, int nbits_val = 8, int seed_val = 1);
+    IVFPQ(int kclusters, int nprobe, int m_sub, int nbits, unsigned int seed);
 
-    void build(const std::vector<DatabaseImage>& database);
-    std::vector<std::string> search(const std::vector<float>& query, int top_k = 10);
+    // Εκπαίδευση coarse clusters + PQ codebooks ΜΟΝΟ σε train_vectors
+    void train(const std::vector<std::vector<float>>& train_vectors, int max_iters = 50);
+
+    // Κωδικοποίηση & εισαγωγή βάσης στο ευρετήριο
+    void buildIndex(const std::vector<DatabaseImage>& database);
+
+    std::vector<std::string> search(const std::vector<float>& query, int top_k) const;
 };
 
 #endif // IVFPQ_HPP

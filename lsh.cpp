@@ -2,103 +2,94 @@
 #include <random>
 #include <cmath>
 #include <algorithm>
-#include <unordered_set>
+#include <utility>
 
-LSH::LSH(int dimensions, int L_val, int k_val, float w_val, int seed) 
-    : L(L_val), k(k_val), w(w_val), dim(dimensions) {
-    
-    std::mt19937 gen(seed); 
-    std::normal_distribution<float> d_norm(0.0f, 1.0f);
-    std::uniform_real_distribution<float> d_uni(0.0f, w);
+LSH::LSH(int dim, int L, int k, float w, unsigned int seed)
+    : dim_(dim), L_(L), k_(k), w_(w) {
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> norm(0.0f, 1.0f);
+    std::uniform_real_distribution<float> unif(0.0f, w_);
+    std::uniform_int_distribution<uint64_t> rdist(1ULL, (1ULL << 31) - 1);
 
-    a.resize(L, std::vector<std::vector<float>>(k, std::vector<float>(dim)));
-    b.resize(L, std::vector<float>(k));
-    hash_tables.resize(L);
+    v_.resize(L_, std::vector<std::vector<float>>(k_, std::vector<float>(dim_)));
+    t_.resize(L_, std::vector<float>(k_));
+    r_.resize(L_, std::vector<uint64_t>(k_));
+    tables_.resize(L_);
 
-    for (int i = 0; i < L; ++i) {
-        for (int j = 0; j < k; ++j) {
-            b[i][j] = d_uni(gen);
-            for (int d = 0; d < dim; ++d) {
-                a[i][j][d] = d_norm(gen);
+    for (int l = 0; l < L_; ++l) {
+        for (int j = 0; j < k_; ++j) {
+            for (int d = 0; d < dim_; ++d) {
+                v_[l][j][d] = norm(rng);
             }
+            t_[l][j] = unif(rng);
+            r_[l][j] = rdist(rng);
         }
     }
 }
 
 uint64_t LSH::computeHash(const std::vector<float>& vec, int table_idx) const {
-    // 64-bit FNV-1a hash συνδυασμός των k τιμών χωρίς heap allocations
-    uint64_t hash_val = 14695981039346656037ULL;
-    const uint64_t fnv_prime = 1099511628211ULL;
-
-    for (int j = 0; j < k; ++j) {
-        float dot_product = 0.0f;
-        const float* a_ptr = a[table_idx][j].data();
-        const float* vec_ptr = vec.data();
-        
-        for (int d = 0; d < dim; ++d) {
-            dot_product += vec_ptr[d] * a_ptr[d];
+    uint64_t key = 1469598103934665603ULL;
+    for (int j = 0; j < k_; ++j) {
+        double dot = 0.0;
+        const auto& vj = v_[table_idx][j];
+        for (int d = 0; d < dim_; ++d) {
+            dot += static_cast<double>(vec[d]) * static_cast<double>(vj[d]);
         }
-
-        int32_t h_j = static_cast<int32_t>(std::floor((dot_product + b[table_idx][j]) / w));
-        uint32_t u_val = static_cast<uint32_t>(h_j);
-
-        hash_val ^= (u_val & 0xFF);
-        hash_val *= fnv_prime;
-        hash_val ^= ((u_val >> 8) & 0xFF);
-        hash_val *= fnv_prime;
-        hash_val ^= ((u_val >> 16) & 0xFF);
-        hash_val *= fnv_prime;
-        hash_val ^= ((u_val >> 24) & 0xFF);
-        hash_val *= fnv_prime;
+        int64_t h = static_cast<int64_t>(std::floor((dot + static_cast<double>(t_[table_idx][j])) / static_cast<double>(w_)));
+        uint64_t u = static_cast<uint64_t>(h) * r_[table_idx][j];
+        key ^= u + 0x9e3779b97f4a7c15ULL + (key << 6) + (key >> 2);
     }
-    return hash_val;
+    return key;
 }
 
 void LSH::build(const std::vector<DatabaseImage>& database) {
-    uint32_t n = static_cast<uint32_t>(database.size());
-    for (uint32_t idx = 0; idx < n; ++idx) {
-        for (int i = 0; i < L; ++i) {
-            uint64_t key = computeHash(database[idx].feature_vector, i);
-            hash_tables[i][key].push_back(idx);
+    for (auto& tbl : tables_) tbl.clear();
+    for (size_t idx = 0; idx < database.size(); ++idx) {
+        for (int l = 0; l < L_; ++l) {
+            uint64_t key = computeHash(database[idx].feature_vector, l);
+            tables_[l][key].push_back(idx);
         }
     }
 }
 
-std::vector<std::string> LSH::search(const std::vector<float>& query, 
-                                    const std::vector<DatabaseImage>& database, 
-                                    int top_k) {
-    std::unordered_set<uint32_t> candidates;
-    candidates.reserve(1024);
+std::vector<std::string> LSH::search(
+    const std::vector<float>& query,
+    const std::vector<DatabaseImage>& database,
+    int top_k
+) const {
+    if (top_k <= 0 || database.empty()) return {};
 
-    for (int i = 0; i < L; ++i) {
-        uint64_t key = computeHash(query, i);
-        auto it = hash_tables[i].find(key);
-        if (it != hash_tables[i].end()) {
-            candidates.insert(it->second.begin(), it->second.end());
+    std::vector<uint8_t> visited(database.size(), 0);
+    std::vector<std::pair<float, std::string>> scored;
+
+    for (int l = 0; l < L_; ++l) {
+        uint64_t key = computeHash(query, l);
+        auto it = tables_[l].find(key);
+        if (it == tables_[l].end()) continue;
+        for (size_t idx : it->second) {
+            if (!visited[idx]) {
+                visited[idx] = 1;
+                scored.emplace_back(l2DistanceSq(query, database[idx].feature_vector), database[idx].id);
+            }
         }
     }
 
-    if (candidates.empty()) return {};
+    auto cmp = [](const std::pair<float, std::string>& a, const std::pair<float, std::string>& b) {
+        if (a.first != b.first) return a.first < b.first;
+        return a.second < b.second;
+    };
 
-    std::vector<std::pair<float, uint32_t>> distances;
-    distances.reserve(candidates.size());
-
-    for (uint32_t idx : candidates) {
-        float dist = squaredEuclideanDistance(query, database[idx].feature_vector);
-        distances.push_back({dist, idx});
+    size_t k = std::min<size_t>(static_cast<size_t>(top_k), scored.size());
+    if (k < scored.size()) {
+        std::partial_sort(scored.begin(), scored.begin() + k, scored.end(), cmp);
+    } else {
+        std::sort(scored.begin(), scored.end(), cmp);
     }
 
-    int limit = std::min(top_k, static_cast<int>(distances.size()));
-    std::partial_sort(distances.begin(), distances.begin() + limit, distances.end(),
-                      [](const std::pair<float, uint32_t>& p1, const std::pair<float, uint32_t>& p2) {
-                          return p1.first < p2.first;
-                      });
-
-    std::vector<std::string> results;
-    results.reserve(limit);
-    for (int i = 0; i < limit; ++i) {
-        results.push_back(database[distances[i].second].id);
+    std::vector<std::string> res;
+    res.reserve(k);
+    for (size_t i = 0; i < k; ++i) {
+        res.push_back(scored[i].second);
     }
-
-    return results;
+    return res;
 }

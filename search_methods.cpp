@@ -1,50 +1,36 @@
 #include "search_methods.hpp"
-#include <queue>
 #include <algorithm>
+#include <utility>
 
-float squaredEuclideanDistance(const std::vector<float>& vec1, const std::vector<float>& vec2) {
-    float sum = 0.0f;
-    const size_t dim = vec1.size();
-    for (size_t i = 0; i < dim; ++i) {
-        float diff = vec1[i] - vec2[i];
-        sum += diff * diff;
-    }
-    return sum;
-}
+std::vector<std::string> exactSearch(
+    const std::vector<float>& query,
+    const std::vector<DatabaseImage>& database,
+    int top_k
+) {
+    if (top_k <= 0 || database.empty()) return {};
 
-std::vector<std::string> exactSearch(const std::vector<float>& query, 
-                                    const std::vector<DatabaseImage>& database, 
-                                    int top_k) {
-    if (database.empty() || top_k <= 0) {
-        return {};
+    std::vector<std::pair<float, std::string>> scored;
+    scored.reserve(database.size());
+    for (const auto& img : database) {
+        scored.emplace_back(l2DistanceSq(query, img.feature_vector), img.id);
     }
 
-    // Στοιχείο του σωρού: (τετράγωνο απόστασης, δείκτης προς το id)
-    // Χρησιμοποιούμε const std::string* για να αποφύγουμε αντιγραφές strings
-    using HeapItem = std::pair<float, const std::string*>;
+    auto cmp = [](const std::pair<float, std::string>& a, const std::pair<float, std::string>& b) {
+        if (a.first != b.first) return a.first < b.first;
+        return a.second < b.second;
+    };
 
-    // Max-Heap: Το στοιχείο με τη μεγαλύτερη απόσταση βρίσκεται στην κορυφή
-    std::priority_queue<HeapItem> max_heap;
-
-    for (const auto& db_img : database) {
-        float dist_sq = squaredEuclideanDistance(query, db_img.feature_vector);
-
-        if ((int)max_heap.size() < top_k) {
-            max_heap.push({dist_sq, &db_img.id});
-        } else if (dist_sq < max_heap.top().first) {
-            max_heap.pop();
-            max_heap.push({dist_sq, &db_img.id});
-        }
+    size_t k = std::min<size_t>(static_cast<size_t>(top_k), scored.size());
+    if (k < scored.size()) {
+        std::partial_sort(scored.begin(), scored.begin() + k, scored.end(), cmp);
+    } else {
+        std::sort(scored.begin(), scored.end(), cmp);
     }
 
-    // Εξαγωγή από το max-heap (βγαίνουν από τη μεγαλύτερη προς τη μικρότερη απόσταση)
-    const int actual_k = static_cast<int>(max_heap.size());
-    std::vector<std::string> results(actual_k);
-
-    for (int i = actual_k - 1; i >= 0; --i) {
-        results[i] = *max_heap.top().second;
-        max_heap.pop();
+    std::vector<std::string> res;
+    res.reserve(k);
+    for (size_t i = 0; i < k; ++i) {
+        res.push_back(scored[i].second);
     }
-
-    return results;
+    return res;
 }

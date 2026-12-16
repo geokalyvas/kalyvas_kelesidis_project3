@@ -12,3 +12,15 @@ runs/
 results_*/
 *.txt
 !split.txt
+mir_smoke/
+cache_smoke/
+runs_smoke/
+mir_smoke/
+cache_smoke/
+runs_smoke/
+mir_smoke/
+cache_smoke/
+runs_smoke/
+mir_smoke/
+cache_smoke/
+runs_smoke/

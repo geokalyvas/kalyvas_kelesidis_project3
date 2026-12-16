@@ -9,29 +9,25 @@
 
 class LSH {
 private:
-    int L;
-    int k;
-    float w;
-    int dim;
+    int dim_;
+    int L_;
+    int k_;
+    float w_;
+    std::vector<std::vector<std::vector<float>>> v_; // [L][k][dim]
+    std::vector<std::vector<float>> t_;              // [L][k]
+    std::vector<std::vector<uint64_t>> r_;           // [L][k]
+    std::vector<std::unordered_map<uint64_t, std::vector<size_t>>> tables_;
 
-    // Διανύσματα προβολής: a[L][k][dim], μετατοπίσεις: b[L][k]
-    std::vector<std::vector<std::vector<float>>> a;
-    std::vector<std::vector<float>> b;
-
-    // Hash Tables: Key 64-bit ακέραιος, Value: Indices διανυσμάτων στη βάση δεδομένων
-    std::vector<std::unordered_map<uint64_t, std::vector<uint32_t>>> hash_tables;
-
-    // Υπολογισμός 64-bit hash key χωρίς string allocations (FNV-1a hash combination)
     uint64_t computeHash(const std::vector<float>& vec, int table_idx) const;
 
 public:
-    LSH(int dimensions, int L_val = 5, int k_val = 4, float w_val = 0.05, int seed = 1);
-
+    LSH(int dim, int L, int k, float w, unsigned int seed);
     void build(const std::vector<DatabaseImage>& database);
-
-    std::vector<std::string> search(const std::vector<float>& query, 
-                                    const std::vector<DatabaseImage>& database, 
-                                    int top_k = 10);
+    std::vector<std::string> search(
+        const std::vector<float>& query,
+        const std::vector<DatabaseImage>& database,
+        int top_k
+    ) const;
 };
 
-#endif
+#endif // LSH_HPP

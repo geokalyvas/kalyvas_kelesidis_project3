@@ -1,126 +1,128 @@
 #include "hypercube.hpp"
+#include <random>
 #include <cmath>
 #include <algorithm>
-#include <queue>
+#include <utility>
 
-Hypercube::Hypercube(int dimensions, int kproj_val, float w_val, int M_val, int probes_val, int seed_val)
-    : kproj(kproj_val), w(w_val), M(M_val), probes(probes_val), dim(dimensions), seed(seed_val), f_gen(seed_val) {
-    
-    std::mt19937 gen(seed_val);
-    std::normal_distribution<float> d_norm(0.0f, 1.0f);
-    std::uniform_real_distribution<float> d_uni(0.0f, w);
+static inline uint64_t splitmix64(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
 
-    v.resize(kproj, std::vector<float>(dim));
-    t.resize(kproj);
-    f_map.resize(kproj);
+Hypercube::Hypercube(int dim, int k_bits, float w, int M, int probes, unsigned int seed)
+    : dim_(dim), k_(k_bits), w_(w), M_(M), probes_(probes) {
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> norm(0.0f, 1.0f);
+    std::uniform_real_distribution<float> unif(0.0f, w_);
+    std::uniform_int_distribution<uint64_t> sdist;
 
-    for (int i = 0; i < kproj; ++i) {
-        t[i] = d_uni(gen);
-        for (int d = 0; d < dim; ++d) {
-            v[i][d] = d_norm(gen);
+    v_.resize(k_, std::vector<float>(dim_));
+    t_.resize(k_);
+    f_seeds_.resize(k_);
+
+    for (int i = 0; i < k_; ++i) {
+        for (int d = 0; d < dim_; ++d) {
+            v_[i][d] = norm(rng);
         }
+        t_[i] = unif(rng);
+        f_seeds_[i] = sdist(rng);
     }
 }
 
-int Hypercube::get_f(int dim_idx, int h_val) {
-    auto it = f_map[dim_idx].find(h_val);
-    if (it == f_map[dim_idx].end()) {
-        std::uniform_int_distribution<int> dist(0, 1);
-        int bit = dist(f_gen);
-        f_map[dim_idx][h_val] = bit;
-        return bit;
-    }
-    return it->second;
-}
-
-uint32_t Hypercube::computeVertex(const std::vector<float>& vec) {
-    uint32_t vertex = 0;
-    for (int i = 0; i < kproj; ++i) {
-        float dot_product = 0.0f;
-        for (int d = 0; d < dim; ++d) {
-            dot_product += vec[d] * v[i][d];
+uint64_t Hypercube::computeVertex(const std::vector<float>& vec) const {
+    uint64_t vertex = 0;
+    for (int i = 0; i < k_; ++i) {
+        double dot = 0.0;
+        const auto& vi = v_[i];
+        for (int d = 0; d < dim_; ++d) {
+            dot += static_cast<double>(vec[d]) * static_cast<double>(vi[d]);
         }
-        int h_val = static_cast<int>(std::floor((dot_product + t[i]) / w));
-        int bit = get_f(i, h_val);
-        vertex |= (static_cast<uint32_t>(bit) << i);
+        int64_t h = static_cast<int64_t>(std::floor((dot + static_cast<double>(t_[i])) / static_cast<double>(w_)));
+        uint64_t bit = splitmix64(static_cast<uint64_t>(h) ^ f_seeds_[i]) & 1ULL;
+        vertex |= (bit << i);
     }
     return vertex;
 }
 
-// Δημιουργία των κοντινότερων κορυφών με BFS αναστροφής bits χωρίς περιττές ταξινομήσεις
-std::vector<uint32_t> Hypercube::getProbingVertices(uint32_t start_vertex, int max_probes) const {
-    std::vector<uint32_t> result;
-    result.reserve(max_probes);
+// Παραγωγή έως probes_ κορυφών κατά αυστηρά αύξουσα απόσταση Hamming (0, 1, 2, ...)
+void Hypercube::generateProbes(uint64_t base_vertex, std::vector<uint64_t>& out_vertices) const {
+    out_vertices.clear();
+    if (probes_ <= 0) return;
+    out_vertices.reserve(static_cast<size_t>(probes_));
+    out_vertices.push_back(base_vertex); // Hamming distance 0
 
-    // Ουρά για αναζήτηση κατά πλάτος: ζεύγος (κορυφή, τελευταίο bit που ανεστράφη)
-    std::queue<std::pair<uint32_t, int>> q;
-    
-    result.push_back(start_vertex);
-    q.push({start_vertex, -1});
+    for (int h = 1; h <= k_ && static_cast<int>(out_vertices.size()) < probes_; ++h) {
+        std::vector<int> comb(h);
+        for (int i = 0; i < h; ++i) comb[i] = i;
 
-    while (!q.empty() && static_cast<int>(result.size()) < max_probes) {
-        auto [curr_v, last_bit] = q.front();
-        q.pop();
+        while (static_cast<int>(out_vertices.size()) < probes_) {
+            uint64_t mask = 0;
+            for (int bit_pos : comb) mask |= (1ULL << bit_pos);
+            out_vertices.push_back(base_vertex ^ mask);
 
-        for (int b = last_bit + 1; b < kproj; ++b) {
-            uint32_t neighbor = curr_v ^ (1U << b);
-            result.push_back(neighbor);
-            if (static_cast<int>(result.size()) >= max_probes) {
-                break;
-            }
-            q.push({neighbor, b});
+            // Επόμενος συνδυασμός h bits από k_
+            int pos = h - 1;
+            while (pos >= 0 && comb[pos] == k_ - h + pos) --pos;
+            if (pos < 0) break;
+            comb[pos]++;
+            for (int j = pos + 1; j < h; ++j) comb[j] = comb[j - 1] + 1;
         }
     }
-
-    return result;
 }
 
 void Hypercube::build(const std::vector<DatabaseImage>& database) {
-    index.clear();
-    for (size_t i = 0; i < database.size(); ++i) {
-        uint32_t vertex = computeVertex(database[i].feature_vector);
-        index[vertex].push_back(i);
+    buckets_.clear();
+    for (size_t idx = 0; idx < database.size(); ++idx) {
+        uint64_t vtx = computeVertex(database[idx].feature_vector);
+        buckets_[vtx].push_back(idx);
     }
 }
 
-std::vector<std::string> Hypercube::search(const std::vector<float>& query, const std::vector<DatabaseImage>& database, int top_k) {
-    uint32_t query_vertex = computeVertex(query);
-    std::vector<uint32_t> vertices_to_check = getProbingVertices(query_vertex, probes);
+std::vector<std::string> Hypercube::search(
+    const std::vector<float>& query,
+    const std::vector<DatabaseImage>& database,
+    int top_k
+) const {
+    if (top_k <= 0 || database.empty() || M_ <= 0 || probes_ <= 0) return {};
 
-    std::vector<std::pair<float, std::string>> candidates;
-    candidates.reserve(M);
+    uint64_t base_vtx = computeVertex(query);
+    std::vector<uint64_t> probe_list;
+    generateProbes(base_vtx, probe_list);
 
-    int points_checked = 0;
+    std::vector<std::pair<float, std::string>> scored;
+    scored.reserve(static_cast<size_t>(M_));
+    int checked = 0;
 
-    // Συλλογή υποψηφίων και άμεσος υπολογισμός τετραγώνου απόστασης χωρίς σάρωση ολόκληρης της βάσης
-    for (uint32_t v_curr : vertices_to_check) {
-        if (points_checked >= M) break;
+    for (uint64_t vtx : probe_list) {
+        if (checked >= M_) break;
+        auto it = buckets_.find(vtx);
+        if (it == buckets_.end()) continue;
 
-        auto it = index.find(v_curr);
-        if (it != index.end()) {
-            for (size_t img_idx : it->second) {
-                if (points_checked >= M) break;
-                
-                // Υπολογισμός τετραγώνου ευκλείδειας απόστασης (αποφυγή περιττού std::sqrt)
-                float dist = squaredEuclideanDistance(query, database[img_idx].feature_vector);
-                candidates.push_back({dist, database[img_idx].id});
-                points_checked++;
-            }
+        for (size_t idx : it->second) {
+            scored.emplace_back(l2DistanceSq(query, database[idx].feature_vector), database[idx].id);
+            checked++;
+            if (checked >= M_) break;
         }
     }
 
-    if (candidates.empty()) {
-        return {};
+    auto cmp = [](const std::pair<float, std::string>& a, const std::pair<float, std::string>& b) {
+        if (a.first != b.first) return a.first < b.first;
+        return a.second < b.second;
+    };
+
+    size_t k = std::min<size_t>(static_cast<size_t>(top_k), scored.size());
+    if (k < scored.size()) {
+        std::partial_sort(scored.begin(), scored.begin() + k, scored.end(), cmp);
+    } else {
+        std::sort(scored.begin(), scored.end(), cmp);
     }
 
-    int result_count = std::min(top_k, static_cast<int>(candidates.size()));
-    std::partial_sort(candidates.begin(), candidates.begin() + result_count, candidates.end());
-
-    std::vector<std::string> results;
-    results.reserve(result_count);
-    for (int i = 0; i < result_count; ++i) {
-        results.push_back(candidates[i].second);
+    std::vector<std::string> res;
+    res.reserve(k);
+    for (size_t i = 0; i < k; ++i) {
+        res.push_back(scored[i].second);
     }
-
-    return results;
+    return res;
 }
