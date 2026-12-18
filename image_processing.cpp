@@ -1,259 +1,236 @@
 #include "image_processing.hpp"
-#include <iostream>
-#include <cmath>
-#include <limits>
-#include <random>
-#include <algorithm>
-#include <cstring>
-
 #include <opencv2/opencv.hpp>
 #include <opencv2/features2d.hpp>
+#include <cmath>
+#include <algorithm>
+#include <random>
+#include <limits>
+#include <stdexcept>
 
-static inline float squaredDistance(const float* __restrict a, const float* __restrict b, size_t dim = SIFT_DIM) {
-    float dist = 0.0f;
-    #pragma GCC ivdep
-    for (size_t i = 0; i < dim; ++i) {
-        float diff = a[i] - b[i];
-        dist += diff * diff;
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+bool extractRootSIFT(
+    const std::string& image_path,
+    int max_points,
+    ExtractedImageLocal& out
+) {
+    out.width = 0;
+    out.height = 0;
+    out.points.clear();
+
+    cv::Mat img = cv::imread(image_path, cv::IMREAD_GRAYSCALE);
+    if (img.empty()) {
+        return false;
     }
-    return dist;
-}
+    out.width = img.cols;
+    out.height = img.rows;
 
-std::vector<float> extractSIFT(const std::string& image_path, size_t& num_descriptors) {
-    num_descriptors = 0;
-    cv::Mat image = cv::imread(image_path, cv::IMREAD_GRAYSCALE);
-    if (image.empty()) {
-        std::cerr << "Σφάλμα: Αδυναμία ανάγνωσης εικόνας: " << image_path << "\n";
-        return {};
-    }
+    // Αφήνουμε την OpenCV να υπολογίσει όλα τα σημεία ,
+    // και έπειτα κάνουμε εμείς αυστηρό φιλτράρισμα/αποκοπή στα max_points με βάση το response.
+    int req = (max_points > 0) ? max_points : 0;
+    cv::Ptr<cv::SIFT> sift = cv::SIFT::create(req);
 
-    cv::Ptr<cv::SIFT> detector = cv::SIFT::create(0);
-    std::vector<cv::KeyPoint> keypoints;
-    cv::Mat descriptors;
-
-    detector->detectAndCompute(image, cv::noArray(), keypoints, descriptors);
-
-    if (descriptors.empty() || descriptors.cols != static_cast<int>(SIFT_DIM)) {
-        return {};
-    }
-
-    num_descriptors = static_cast<size_t>(descriptors.rows);
-    std::vector<float> result(num_descriptors * SIFT_DIM);
-
-    if (descriptors.isContinuous()) {
-        std::memcpy(result.data(), descriptors.ptr<float>(), num_descriptors * SIFT_DIM * sizeof(float));
-    } else {
-        for (size_t r = 0; r < num_descriptors; ++r) {
-            std::memcpy(result.data() + r * SIFT_DIM, descriptors.ptr<float>(static_cast<int>(r)), SIFT_DIM * sizeof(float));
-        }
-    }
-
-    return result;
-}
-
-SIFTFeatures extractSIFTFeatures(const std::string& image_path) {
-    SIFTFeatures feat;
-    cv::Mat image = cv::imread(image_path, cv::IMREAD_GRAYSCALE);
-    if (image.empty()) {
-        std::cerr << "Σφάλμα: Αδυναμία ανάγνωσης εικόνας: " << image_path << "\n";
-        return feat;
-    }
-
-    feat.width = image.cols;
-    feat.height = image.rows;
-
-    cv::Ptr<cv::SIFT> detector = cv::SIFT::create(0);
     std::vector<cv::KeyPoint> kps;
-    cv::Mat descriptors;
+    cv::Mat descs;
+    sift->detectAndCompute(img, cv::noArray(), kps, descs);
 
-    detector->detectAndCompute(image, cv::noArray(), kps, descriptors);
-
-    if (descriptors.empty() || descriptors.cols != static_cast<int>(SIFT_DIM)) {
-        return feat;
+    if (kps.empty() || descs.empty() || descs.cols != SIFT_DIM) {
+        return true; // Έγκυρη ανάγνωση εικόνας, 0 σημεία
     }
 
-    feat.num_descriptors = static_cast<size_t>(descriptors.rows);
-    feat.keypoints.resize(feat.num_descriptors);
-    for (size_t i = 0; i < feat.num_descriptors; ++i) {
-        feat.keypoints[i] = {static_cast<double>(kps[i].pt.x), static_cast<double>(kps[i].pt.y)};
+    if (descs.type() != CV_32F) {
+        descs.convertTo(descs, CV_32F);
     }
 
-    feat.descriptors.resize(feat.num_descriptors * SIFT_DIM);
-    if (descriptors.isContinuous()) {
-        std::memcpy(feat.descriptors.data(), descriptors.ptr<float>(), feat.num_descriptors * SIFT_DIM * sizeof(float));
-    } else {
-        for (size_t r = 0; r < feat.num_descriptors; ++r) {
-            std::memcpy(feat.descriptors.data() + r * SIFT_DIM, descriptors.ptr<float>(static_cast<int>(r)), SIFT_DIM * sizeof(float));
+    struct RawItem {
+        float response;
+        LocalFeatureRow row;
+    };
+
+    std::vector<RawItem> valid;
+    valid.reserve(kps.size());
+
+    const double deg2rad = M_PI / 180.0;
+    for (int i = 0; i < descs.rows; ++i) {
+        const float* d = descs.ptr<float>(i);
+        double l1 = 0.0;
+        for (int c = 0; c < SIFT_DIM; ++c) {
+            if (d[c] > 0.0f) l1 += static_cast<double>(d[c]);
         }
+        // Απόρριψη μηδενικής γραμμής μαζί με το αντίστοιχο σημείο
+        if (l1 <= 1e-12 || !std::isfinite(l1)) {
+            continue;
+        }
+
+        RawItem item;
+        item.response = kps[i].response;
+        item.row.x = kps[i].pt.x;
+        item.row.y = kps[i].pt.y;
+        item.row.scale = kps[i].size;
+        double ang = (kps[i].angle >= 0.0f) ? (static_cast<double>(kps[i].angle) * deg2rad) : 0.0;
+        item.row.angle_rad = static_cast<float>(ang);
+
+        double l2_sq = 0.0;
+        for (int c = 0; c < SIFT_DIM; ++c) {
+            double v = (d[c] > 0.0f) ? std::sqrt(static_cast<double>(d[c]) / l1) : 0.0;
+            item.row.desc[c] = static_cast<float>(v);
+            l2_sq += v * v;
+        }
+        if (l2_sq <= 1e-12 || !std::isfinite(l2_sq)) {
+            continue;
+        }
+        float inv_l2 = static_cast<float>(1.0 / std::sqrt(l2_sq));
+        for (int c = 0; c < SIFT_DIM; ++c) {
+            item.row.desc[c] *= inv_l2;
+        }
+
+        valid.push_back(item);
     }
 
-    return feat;
+    // Ντετερμινιστική ταξινόμηση κατά φθίνον response και αποκοπή στα max_points
+    std::sort(valid.begin(), valid.end(), [](const RawItem& a, const RawItem& b) {
+        if (a.response != b.response) return a.response > b.response;
+        if (a.row.x != b.row.x) return a.row.x < b.row.x;
+        if (a.row.y != b.row.y) return a.row.y < b.row.y;
+        if (a.row.scale != b.row.scale) return a.row.scale < b.row.scale;
+        return a.row.angle_rad < b.row.angle_rad;
+    });
+
+    if (max_points > 0 && static_cast<int>(valid.size()) > max_points) {
+        valid.resize(static_cast<size_t>(max_points));
+    }
+
+    out.points.reserve(valid.size());
+    for (const auto& it : valid) {
+        out.points.push_back(it.row);
+    }
+    return true;
 }
 
-std::vector<float> buildVocabulary(
-    const std::string& hp_path, 
-    const DatasetSplit& dataset, 
-    int K, 
-    int S, 
-    unsigned int seed, 
+static inline float distSq128(const float* a, const float* b) {
+    float s = 0.0f;
+    for (int d = 0; d < SIFT_DIM; ++d) {
+        float diff = a[d] - b[d];
+        s += diff * diff;
+    }
+    return s;
+}
+
+std::vector<float> trainBoVWVocabulary(
+    const std::vector<const float*>& train_descs,
+    int V,
+    unsigned int seed,
     int max_iters
 ) {
+    const size_t N = train_descs.size();
+    if (V <= 0 || N < static_cast<size_t>(V)) {
+        throw std::runtime_error("trainBoVWVocabulary: ανεπαρκή training RootSIFT σημεία για V=" + std::to_string(V));
+    }
+
     std::mt19937 rng(seed);
-    std::vector<float> all_descriptors;
-    all_descriptors.reserve(dataset.train.size() * 6 * static_cast<size_t>(S) * SIFT_DIM);
+    std::vector<size_t> perm(N);
+    for (size_t i = 0; i < N; ++i) perm[i] = i;
+    std::shuffle(perm.begin(), perm.end(), rng);
 
-    std::cout << "\n--- Συλλογή Δεδομένων Training (Έως " << S << " ανά εικόνα) ---\n";
-    for (const auto& seq : dataset.train) {
-        for (int i = 1; i <= 6; ++i) {
-            std::string img_path = hp_path + "/" + seq + "/" + std::to_string(i) + ".ppm";
-            size_t n_descs = 0;
-            std::vector<float> descs = extractSIFT(img_path, n_descs);
-
-            if (n_descs == 0) continue;
-
-            if (static_cast<int>(n_descs) <= S) {
-                all_descriptors.insert(all_descriptors.end(), descs.begin(), descs.end());
-            } else {
-                std::vector<size_t> idx(n_descs);
-                for (size_t j = 0; j < n_descs; ++j) idx[j] = j;
-                std::shuffle(idx.begin(), idx.end(), rng);
-
-                size_t cur_size = all_descriptors.size();
-                all_descriptors.resize(cur_size + static_cast<size_t>(S) * SIFT_DIM);
-                float* dst = all_descriptors.data() + cur_size;
-
-                for (int j = 0; j < S; ++j) {
-                    const float* src = descs.data() + idx[j] * SIFT_DIM;
-                    std::memcpy(dst + j * SIFT_DIM, src, SIFT_DIM * sizeof(float));
-                }
-            }
-        }
+    std::vector<float> centroids(static_cast<size_t>(V) * SIFT_DIM, 0.0f);
+    for (int k = 0; k < V; ++k) {
+        std::copy(train_descs[perm[k]], train_descs[perm[k]] + SIFT_DIM, &centroids[static_cast<size_t>(k) * SIFT_DIM]);
     }
 
-    size_t N = all_descriptors.size() / SIFT_DIM;
-    std::cout << "Συνολικά εκπαιδευτικά σημεία N: " << N << "\n";
-
-    if (N == 0 || static_cast<size_t>(K) > N) {
-        std::cerr << "Σφάλμα: Ανεπαρκή σημεία για K = " << K << "\n";
-        return {};
-    }
-
-    std::vector<size_t> sample_indices(N);
-    for (size_t i = 0; i < N; ++i) sample_indices[i] = i;
-    std::shuffle(sample_indices.begin(), sample_indices.end(), rng);
-
-    std::vector<float> centers(static_cast<size_t>(K) * SIFT_DIM);
-    for (int k = 0; k < K; ++k) {
-        const float* src = all_descriptors.data() + sample_indices[k] * SIFT_DIM;
-        std::memcpy(centers.data() + k * SIFT_DIM, src, SIFT_DIM * sizeof(float));
-    }
-
-    std::cout << "Εκτέλεση K-means (K=" << K << ")\n";
-    std::vector<int> assignments(N, -1);
+    std::vector<int> assign(N, -1);
+    std::vector<double> sums(static_cast<size_t>(V) * SIFT_DIM, 0.0);
+    std::vector<size_t> counts(static_cast<size_t>(V), 0);
 
     for (int iter = 0; iter < max_iters; ++iter) {
         size_t changes = 0;
 
-        #pragma omp parallel for schedule(static) reduction(+:changes)
+        #pragma omp parallel for reduction(+:changes) schedule(static)
         for (size_t i = 0; i < N; ++i) {
-            const float* point = all_descriptors.data() + i * SIFT_DIM;
-            float min_dist = std::numeric_limits<float>::max();
-            int best_cluster = 0;
-
-            for (int k = 0; k < K; ++k) {
-                float dist = squaredDistance(point, centers.data() + k * SIFT_DIM);
-                if (dist < min_dist) {
-                    min_dist = dist;
-                    best_cluster = k;
+            const float* pt = train_descs[i];
+            float best_d = std::numeric_limits<float>::max();
+            int best_k = 0;
+            for (int k = 0; k < V; ++k) {
+                float d = distSq128(pt, &centroids[static_cast<size_t>(k) * SIFT_DIM]);
+                if (d < best_d) {
+                    best_d = d;
+                    best_k = k;
                 }
             }
-
-            if (assignments[i] != best_cluster) {
-                assignments[i] = best_cluster;
+            if (assign[i] != best_k) {
+                assign[i] = best_k;
                 changes++;
             }
         }
 
-        if (changes == 0 && iter > 0) {
-            std::cout << "Σύγκλιση K-means στην επανάληψη " << iter + 1 << ".\n";
-            break;
-        }
+        if (changes == 0 && iter > 0) break;
 
-        std::vector<double> new_centers(static_cast<size_t>(K) * SIFT_DIM, 0.0);
-        std::vector<size_t> counts(K, 0);
+        std::fill(sums.begin(), sums.end(), 0.0);
+        std::fill(counts.begin(), counts.end(), 0);
 
         for (size_t i = 0; i < N; ++i) {
-            int cluster = assignments[i];
-            counts[cluster]++;
-            const float* pt = all_descriptors.data() + i * SIFT_DIM;
-            double* nc = new_centers.data() + cluster * SIFT_DIM;
-
-            #pragma GCC ivdep
-            for (size_t d = 0; d < SIFT_DIM; ++d) {
-                nc[d] += static_cast<double>(pt[d]);
+            int k = assign[i];
+            counts[k]++;
+            double* dst = &sums[static_cast<size_t>(k) * SIFT_DIM];
+            const float* pt = train_descs[i];
+            for (int d = 0; d < SIFT_DIM; ++d) {
+                dst[d] += static_cast<double>(pt[d]);
             }
         }
 
-        for (int k = 0; k < K; ++k) {
-            float* c = centers.data() + k * SIFT_DIM;
+        std::uniform_int_distribution<size_t> rdist(0, N - 1);
+        for (int k = 0; k < V; ++k) {
+            float* cptr = &centroids[static_cast<size_t>(k) * SIFT_DIM];
             if (counts[k] > 0) {
-                double inv_count = 1.0 / static_cast<double>(counts[k]);
-                const double* nc = new_centers.data() + k * SIFT_DIM;
-                for (size_t d = 0; d < SIFT_DIM; ++d) {
-                    c[d] = static_cast<float>(nc[d] * inv_count);
+                double inv = 1.0 / static_cast<double>(counts[k]);
+                const double* sptr = &sums[static_cast<size_t>(k) * SIFT_DIM];
+                for (int d = 0; d < SIFT_DIM; ++d) {
+                    cptr[d] = static_cast<float>(sptr[d] * inv);
                 }
             } else {
-                std::uniform_int_distribution<size_t> dist_n(0, N - 1);
-                size_t rand_idx = dist_n(rng);
-                std::memcpy(c, all_descriptors.data() + rand_idx * SIFT_DIM, SIFT_DIM * sizeof(float));
+                const float* rp = train_descs[rdist(rng)];
+                std::copy(rp, rp + SIFT_DIM, cptr);
             }
         }
     }
 
-    std::cout << "Το λεξιλόγιο ολοκληρώθηκε (" << K << " κέντρα).\n";
-    return centers;
+    return centroids;
 }
 
-std::vector<float> computeImageVectorFromDescriptors(
-    const float* descriptors_data,
-    size_t num_descriptors,
-    const std::vector<float>& vocabulary,
-    size_t K
+std::vector<float> encodeBoVWL2(
+    const float* local_rows,
+    int num_points,
+    const std::vector<float>& vocab,
+    int V
 ) {
-    std::vector<float> image_vector(K, 0.0f);
-    if (num_descriptors == 0 || descriptors_data == nullptr || vocabulary.size() < K * SIFT_DIM) {
-        return image_vector;
-    }
+    std::vector<float> hist(static_cast<size_t>(V), 0.0f);
+    if (num_points <= 0 || V <= 0) return hist;
 
-    for (size_t i = 0; i < num_descriptors; ++i) {
-        const float* desc = descriptors_data + i * SIFT_DIM;
-        float min_dist = std::numeric_limits<float>::max();
-        size_t closest_cluster = 0;
-
-        for (size_t k = 0; k < K; ++k) {
-            float dist = squaredDistance(desc, vocabulary.data() + k * SIFT_DIM);
-            if (dist < min_dist) {
-                min_dist = dist;
-                closest_cluster = k;
+    for (int i = 0; i < num_points; ++i) {
+        const float* desc = local_rows + static_cast<size_t>(i) * LOCAL_ROW_FLOATS + 4;
+        float best_d = std::numeric_limits<float>::max();
+        int best_k = 0;
+        for (int k = 0; k < V; ++k) {
+            float d = distSq128(desc, &vocab[static_cast<size_t>(k) * SIFT_DIM]);
+            if (d < best_d) {
+                best_d = d;
+                best_k = k;
             }
         }
-        image_vector[closest_cluster] += 1.0f;
+        hist[best_k] += 1.0f;
     }
 
-    float inv_total = 1.0f / static_cast<float>(num_descriptors);
-    for (size_t k = 0; k < K; ++k) {
-        image_vector[k] *= inv_total;
+    // L2-κανονικοποίηση σε κάθε μη μηδενικό ιστόγραμμα
+    double l2_sq = 0.0;
+    for (int k = 0; k < V; ++k) {
+        l2_sq += static_cast<double>(hist[k]) * static_cast<double>(hist[k]);
     }
-
-    return image_vector;
-}
-
-std::vector<float> computeImageVector(
-    const std::string& image_path, 
-    const std::vector<float>& vocabulary,
-    size_t K
-) {
-    size_t n_descs = 0;
-    std::vector<float> descriptors = extractSIFT(image_path, n_descs);
-    return computeImageVectorFromDescriptors(descriptors.data(), n_descs, vocabulary, K);
+    if (l2_sq > 0.0) {
+        float inv = static_cast<float>(1.0 / std::sqrt(l2_sq));
+        for (int k = 0; k < V; ++k) {
+            hist[k] *= inv;
+        }
+    }
+    return hist;
 }
