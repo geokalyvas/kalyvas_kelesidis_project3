@@ -1,4 +1,5 @@
 #include "geometry.hpp"
+#include "image_processing.hpp"
 #include <cmath>
 #include <algorithm>
 #include <limits>
@@ -10,49 +11,50 @@ static double computeMedian(std::vector<double>& vals) {
     size_t mid = n / 2;
     std::nth_element(vals.begin(), vals.begin() + mid, vals.end());
     double m1 = vals[mid];
-    if (n % 2 == 1) {
-        return m1;
-    }
+    if (n % 2 == 1) return m1;
     double m2 = *std::max_element(vals.begin(), vals.begin() + mid);
     return 0.5 * (m1 + m2);
 }
 
-std::vector<Match> matchDescriptorsLowe(
-    const SIFTFeatures& query_feat,
-    const SIFTFeatures& cand_feat,
+std::vector<std::pair<int, int>> matchLocalLoweIndices(
+    const float* q_local_rows,
+    int nq,
+    const float* c_local_rows,
+    int nc,
     double rho
 ) {
-    std::vector<Match> matches;
-    const size_t nq = query_feat.num_descriptors;
-    const size_t nc = cand_feat.num_descriptors;
-    if (nq == 0 || nc < 2) return matches;
+    std::vector<std::pair<int, int>> matches;
+    if (nq <= 0 || nc < 2 || !q_local_rows || !c_local_rows) return matches;
 
-    using RowMatXf = Eigen::Matrix<float, Eigen::Dynamic, static_cast<int>(SIFT_DIM), Eigen::RowMajor>;
-    Eigen::Map<const RowMatXf> Q_mat(query_feat.descriptors.data(), static_cast<Eigen::Index>(nq), static_cast<Eigen::Index>(SIFT_DIM));
-    Eigen::Map<const RowMatXf> C_mat(cand_feat.descriptors.data(), static_cast<Eigen::Index>(nc), static_cast<Eigen::Index>(SIFT_DIM));
+    using RowMatFull = Eigen::Matrix<float, Eigen::Dynamic, LOCAL_ROW_FLOATS, Eigen::RowMajor>;
+    Eigen::Map<const RowMatFull> Q_full(q_local_rows, nq, LOCAL_ROW_FLOATS);
+    Eigen::Map<const RowMatFull> C_full(c_local_rows, nc, LOCAL_ROW_FLOATS);
+
+    auto Q_mat = Q_full.rightCols<SIFT_DIM>();
+    auto C_mat = C_full.rightCols<SIFT_DIM>();
 
     Eigen::VectorXf q_norm2 = Q_mat.rowwise().squaredNorm();
     Eigen::VectorXf c_norm2 = C_mat.rowwise().squaredNorm();
 
-    const float rho_sq_f = static_cast<float>(rho * rho);
-    const Eigen::Index BLOCK_SIZE = 256;
+    const double rho_sq = rho * rho;
+    const int BLOCK_SIZE = 256;
     Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor> dots;
 
-    matches.reserve(std::min(nq, nc) / 2);
+    matches.reserve(static_cast<size_t>(std::min(nq, nc) / 2));
 
-    for (Eigen::Index r0 = 0; r0 < static_cast<Eigen::Index>(nq); r0 += BLOCK_SIZE) {
-        Eigen::Index rows = std::min(BLOCK_SIZE, static_cast<Eigen::Index>(nq) - r0);
+    for (int r0 = 0; r0 < nq; r0 += BLOCK_SIZE) {
+        int rows = std::min(BLOCK_SIZE, nq - r0);
         dots.noalias() = Q_mat.middleRows(r0, rows) * C_mat.transpose();
 
-        for (Eigen::Index i = 0; i < rows; ++i) {
+        for (int i = 0; i < rows; ++i) {
             const float qn = q_norm2(r0 + i);
             const float* dot_row = dots.row(i).data();
 
             float best1 = std::numeric_limits<float>::max();
             float best2 = std::numeric_limits<float>::max();
-            Eigen::Index best1_idx = -1;
+            int best1_idx = -1;
 
-            for (Eigen::Index j = 0; j < static_cast<Eigen::Index>(nc); ++j) {
+            for (int j = 0; j < nc; ++j) {
                 float d2 = qn + c_norm2(j) - 2.0f * dot_row[j];
                 if (d2 < best1) {
                     best2 = best1;
@@ -63,13 +65,11 @@ std::vector<Match> matchDescriptorsLowe(
                 }
             }
 
-            if (best1_idx >= 0 && std::isfinite(best1) && std::isfinite(best2)) {
-                float d1_pos = std::max(0.0f, best1);
-                float d2_pos = std::max(0.0f, best2);
-                if (d1_pos < rho_sq_f * d2_pos) {
-                    const auto& pq = query_feat.keypoints[static_cast<size_t>(r0 + i)];
-                    const auto& pc = cand_feat.keypoints[static_cast<size_t>(best1_idx)];
-                    matches.push_back({{pq.first, pq.second}, {pc.first, pc.second}});
+            if (best1_idx >= 0) {
+                double d1_sq = std::max(0.0, static_cast<double>(best1));
+                double d2_sq = std::max(0.0, static_cast<double>(best2));
+                if (d1_sq < rho_sq * d2_sq) {
+                    matches.emplace_back(r0 + i, best1_idx);
                 }
             }
         }
@@ -83,15 +83,6 @@ bool isDegenerate4(const Point2D q[4], const Point2D c[4]) {
     const double MIN_AREA2 = 2.0;
     const double MIN_RATIO = 1e-2;
 
-    // 0. Έλεγχος πεπερασμένων συντεταγμένων
-    for (int i = 0; i < 4; ++i) {
-        if (!std::isfinite(q[i].x) || !std::isfinite(q[i].y) ||
-            !std::isfinite(c[i].x) || !std::isfinite(c[i].y)) {
-            return true;
-        }
-    }
-
-    // 1. Έλεγχος επαναλαμβανόμενων σημείων και στις δύο εικόνες
     for (int i = 0; i < 4; ++i) {
         for (int j = i + 1; j < 4; ++j) {
             double dqx = q[i].x - q[j].x, dqy = q[i].y - q[j].y;
@@ -101,7 +92,6 @@ bool isDegenerate4(const Point2D q[4], const Point2D c[4]) {
         }
     }
 
-    // 2. Έλεγχος συνευθειακών τριάδων, σχεδόν εκφυλισμένων τετράδων & διατήρησης προσανατολισμού
     static const int triples[4][3] = {
         {0, 1, 2}, {0, 1, 3}, {0, 2, 3}, {1, 2, 3}
     };
@@ -125,42 +115,13 @@ bool isDegenerate4(const Point2D q[4], const Point2D c[4]) {
         double c_max_e2 = std::max({cabx * cabx + caby * caby, cacx * cacx + cacy * cacy, cbcx * cbcx + cbcy * cbcy});
         if (c_area2 < MIN_AREA2 || c_area2 < MIN_RATIO * c_max_e2) return true;
 
-        // Απορρίπτει συστραμμένες (twisted) τετράδες όπου η ευθεία στο άπειρο τέμνει την τετράδα
         if ((q_cross > 0.0) != (c_cross > 0.0)) return true;
     }
 
     return false;
 }
 
-bool projectsCornersFinitely(const Eigen::Matrix3d& H, int img_width, int img_height) {
-    if (img_width <= 1 || img_height <= 1) return false;
-
-    const double W = static_cast<double>(img_width - 1);
-    const double H_dim = static_cast<double>(img_height - 1);
-    const Point2D corners[4] = {
-        {0.0, 0.0},
-        {W,   0.0},
-        {W,   H_dim},
-        {0.0, H_dim}
-    };
-
-    for (int i = 0; i < 4; ++i) {
-        const double x = corners[i].x;
-        const double y = corners[i].y;
-        const double denom = H(2, 0) * x + H(2, 1) * y + H(2, 2);
-        if (!std::isfinite(denom) || std::abs(denom) < 1e-9) {
-            return false;
-        }
-        const double px = (H(0, 0) * x + H(0, 1) * y + H(0, 2)) / denom;
-        const double py = (H(1, 0) * x + H(1, 1) * y + H(1, 2)) / denom;
-        if (!std::isfinite(px) || !std::isfinite(py)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-bool isValidHomography(const Eigen::Matrix3d& H, int query_width, int query_height) {
+bool isValidHomography(const Eigen::Matrix3d& H) {
     for (int r = 0; r < 3; ++r) {
         for (int c = 0; c < 3; ++c) {
             if (!std::isfinite(H(r, c))) return false;
@@ -172,18 +133,16 @@ bool isValidHomography(const Eigen::Matrix3d& H, int query_width, int query_heig
 
     Eigen::Matrix3d H_unit = H / fnorm;
     double det = std::abs(H_unit.determinant());
-    if (!std::isfinite(det) || det < 1e-14) return false;
+    if (!std::isfinite(det) || det < 1e-15) return false;
 
-    if (query_width > 0 && query_height > 0) {
-        if (!projectsCornersFinitely(H, query_width, query_height)) {
-            return false;
-        }
-    }
+    Eigen::JacobiSVD<Eigen::Matrix3d> svd(H_unit);
+    const auto& sv = svd.singularValues();
+    if (!std::isfinite(sv(0)) || !std::isfinite(sv(2))) return false;
+    if (sv(2) < 1e-12 || (sv(0) / sv(2)) > 1e9) return false;
 
     return true;
 }
 
-// Γρήγορο, stack-allocated 4-point κανονικοποιημένο DLT για τον εσωτερικό βρόχο RANSAC
 static bool computeNormalizedDLT4(
     const Point2D src[4],
     const Point2D dst[4],
@@ -264,7 +223,6 @@ static bool computeNormalizedDLT4(
         }
     }
 
-    // Έλεγχος συνοχής προσήμου παρονομαστή (cheirality) στα 4 σημεία δείγματος
     double w0 = H(2, 0) * src[0].x + H(2, 1) * src[0].y + H(2, 2);
     if (!std::isfinite(w0) || std::abs(w0) < 1e-9) return false;
     if (w0 < 0.0) H = -H;
@@ -301,9 +259,7 @@ static bool computeNormalization(
     }
     mean_dist /= static_cast<double>(n);
 
-    if (!std::isfinite(mean_dist) || mean_dist < 1e-9) {
-        return false;
-    }
+    if (!std::isfinite(mean_dist) || mean_dist < 1e-9) return false;
 
     const double scale = std::sqrt(2.0) / mean_dist;
     const double inv_scale = 1.0 / scale;
@@ -365,7 +321,7 @@ bool computeNormalizedDLT(
 
     Eigen::JacobiSVD<Eigen::Matrix3d> svd_hn(H_n);
     const auto& sv_hn = svd_hn.singularValues();
-    if (!std::isfinite(sv_hn(0)) || !std::isfinite(sv_hn(2)) || sv_hn(2) < 1e-10 || (sv_hn(0) / sv_hn(2)) > 1e7) {
+    if (!std::isfinite(sv_hn(0)) || !std::isfinite(sv_hn(2)) || sv_hn(2) < 1e-8 || (sv_hn(0) / sv_hn(2)) > 1e4) {
         return false;
     }
 
@@ -380,7 +336,6 @@ bool computeNormalizedDLT(
 
     if (!isValidHomography(H)) return false;
 
-    // Προσανατολισμός ώστε η πλειοψηφία των σημείων να έχει w > 0
     int pos_cnt = 0;
     for (size_t i = 0; i < k; ++i) {
         if (H(2, 0) * src[i].x + H(2, 1) * src[i].y + H(2, 2) > 0.0) pos_cnt++;
@@ -391,44 +346,6 @@ bool computeNormalizedDLT(
 
     H_out = H;
     return true;
-}
-
-static int countHomographyInliersFast(
-    const Eigen::Matrix3d& H,
-    const std::vector<Match>& matches,
-    double tau_sq,
-    int min_required
-) {
-    const double h00 = H(0, 0), h01 = H(0, 1), h02 = H(0, 2);
-    const double h10 = H(1, 0), h11 = H(1, 1), h12 = H(1, 2);
-    const double h20 = H(2, 0), h21 = H(2, 1), h22 = H(2, 2);
-
-    const int M = static_cast<int>(matches.size());
-    int count = 0;
-
-    for (int i = 0; i < M; ++i) {
-        if (count + (M - i) < min_required) {
-            return -1;
-        }
-
-        const double x = matches[i].p_q.x;
-        const double y = matches[i].p_q.y;
-
-        const double denom = h20 * x + h21 * y + h22;
-        if (denom <= 1e-9 || !std::isfinite(denom)) continue;
-
-        const double inv_d = 1.0 / denom;
-        const double px = (h00 * x + h01 * y + h02) * inv_d;
-        const double py = (h10 * x + h11 * y + h12) * inv_d;
-        if (!std::isfinite(px) || !std::isfinite(py)) continue;
-
-        const double dx = matches[i].p_c.x - px;
-        const double dy = matches[i].p_c.y - py;
-        if (dx * dx + dy * dy < tau_sq) {
-            ++count;
-        }
-    }
-    return count;
 }
 
 static void evaluateHomographyInliers(
@@ -469,10 +386,33 @@ static void evaluateHomographyInliers(
     }
 }
 
+int countInliersUnderHomography(
+    const Eigen::Matrix3d& H,
+    const std::vector<Match>& matches,
+    double tau
+) {
+    const double tau_sq = tau * tau;
+    const double h00 = H(0, 0), h01 = H(0, 1), h02 = H(0, 2);
+    const double h10 = H(1, 0), h11 = H(1, 1), h12 = H(1, 2);
+    const double h20 = H(2, 0), h21 = H(2, 1), h22 = H(2, 2);
+
+    int cnt = 0;
+    for (const auto& m : matches) {
+        const double denom = h20 * m.p_q.x + h21 * m.p_q.y + h22;
+        if (std::abs(denom) < 1e-9 || !std::isfinite(denom)) continue;
+        const double inv_d = 1.0 / denom;
+        const double px = (h00 * m.p_q.x + h01 * m.p_q.y + h02) * inv_d;
+        const double py = (h10 * m.p_q.x + h11 * m.p_q.y + h12) * inv_d;
+        if (!std::isfinite(px) || !std::isfinite(py)) continue;
+        const double dx = m.p_c.x - px;
+        const double dy = m.p_c.y - py;
+        if (dx * dx + dy * dy < tau_sq) cnt++;
+    }
+    return cnt;
+}
+
 VerificationResult runRansacHomography(
     const std::vector<Match>& matches,
-    int query_width,
-    int query_height,
     double tau,
     int T_max,
     double p,
@@ -482,9 +422,7 @@ VerificationResult runRansacHomography(
     VerificationResult res;
     const int M = static_cast<int>(matches.size());
     res.num_matches = M;
-    if (M < 4 || T_max <= 0) {
-        return res;
-    }
+    if (M < 4 || T_max <= 0) return res;
 
     const double tau_sq = tau * tau;
     std::uniform_int_distribution<int> dist(0, M - 1);
@@ -498,8 +436,8 @@ VerificationResult runRansacHomography(
 
     std::vector<int> cur_inliers;
     std::vector<double> cur_errors;
-    cur_inliers.reserve(M);
-    cur_errors.reserve(M);
+    cur_inliers.reserve(static_cast<size_t>(M));
+    cur_errors.reserve(static_cast<size_t>(M));
 
     for (int iter = 0; iter < current_Tmax; ++iter) {
         int idx[4];
@@ -525,26 +463,14 @@ VerificationResult runRansacHomography(
             c4[s] = matches[idx[s]].p_c;
         }
 
-        if (isDegenerate4(q4, c4)) {
-            continue;
-        }
+        if (isDegenerate4(q4, c4)) continue;
 
         Eigen::Matrix3d H;
-        if (!computeNormalizedDLT4(q4, c4, H)) {
-            continue;
-        }
-
-        int min_req = std::max(4, best_count);
-        int fast_cnt = countHomographyInliersFast(H, matches, tau_sq, min_req);
-        if (fast_cnt < min_req) {
-            continue;
-        }
+        if (!computeNormalizedDLT4(q4, c4, H)) continue;
 
         evaluateHomographyInliers(H, matches, tau_sq, cur_inliers, cur_errors);
         int cnt = static_cast<int>(cur_inliers.size());
-        if (cnt < 4) {
-            continue;
-        }
+        if (cnt < 4) continue;
 
         if (!found_best || cnt > best_count) {
             double med = computeMedian(cur_errors);
@@ -588,7 +514,6 @@ VerificationResult runRansacHomography(
         return res;
     }
 
-    // Επανεκτίμηση (refit) χρησιμοποιώντας ΜΟΝΟ τα m inliers της καλύτερης υπόθεσης
     const size_t m = best_inliers.size();
     std::vector<Point2D> refit_src(m), refit_dst(m);
     for (size_t i = 0; i < m; ++i) {
@@ -597,8 +522,7 @@ VerificationResult runRansacHomography(
     }
 
     Eigen::Matrix3d H_refit;
-    if (computeNormalizedDLT(refit_src, refit_dst, H_refit) &&
-        isValidHomography(H_refit, query_width, query_height)) {
+    if (computeNormalizedDLT(refit_src, refit_dst, H_refit)) {
         evaluateHomographyInliers(H_refit, matches, tau_sq, cur_inliers, cur_errors);
         if (static_cast<int>(cur_inliers.size()) >= 4) {
             res.valid = true;
@@ -609,7 +533,7 @@ VerificationResult runRansacHomography(
         }
     }
 
-    if (isValidHomography(best_H, query_width, query_height)) {
+    if (isValidHomography(best_H)) {
         res.valid = true;
         res.num_inliers = best_count;
         res.median_error = best_median;
@@ -620,14 +544,10 @@ VerificationResult runRansacHomography(
 
 bool loadGroundTruthHomography(const std::string& filepath, Eigen::Matrix3d& H_gt) {
     std::ifstream file(filepath);
-    if (!file.is_open()) {
-        return false;
-    }
+    if (!file.is_open()) return false;
     for (int r = 0; r < 3; ++r) {
         for (int c = 0; c < 3; ++c) {
-            if (!(file >> H_gt(r, c)) || !std::isfinite(H_gt(r, c))) {
-                return false;
-            }
+            if (!(file >> H_gt(r, c)) || !std::isfinite(H_gt(r, c))) return false;
         }
     }
     return true;
@@ -640,7 +560,7 @@ bool computeCornerError(
     int img_height,
     double& out_error
 ) {
-    if (!isValidHomography(H_est, img_width, img_height)) {
+    if (img_width <= 1 || img_height <= 1 || !isValidHomography(H_est)) {
         return false;
     }
 
@@ -670,7 +590,6 @@ bool computeCornerError(
         if (!std::isfinite(ex) || !std::isfinite(ey) || !std::isfinite(gx) || !std::isfinite(gy)) {
             return false;
         }
-
         sum_err += std::hypot(ex - gx, ey - gy);
     }
 
