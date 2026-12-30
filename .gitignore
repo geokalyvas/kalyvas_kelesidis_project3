@@ -9,7 +9,6 @@ mirflickr
 mirflickr/
 cache/
 runs/
-results_*/
 *.txt
 !split.txt
 mir_smoke/
